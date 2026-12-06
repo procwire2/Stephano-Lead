@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Niche Radar - watch RSS feeds, score buying intent with Gemini, alert on Telegram."""
 import argparse
+import functools
 import html
 import json
 import os
@@ -20,6 +21,7 @@ import yaml
 ROOT = Path(__file__).parent
 SEEN_FILE = ROOT / "state" / "seen.json"
 MAX_SEEN = 5000
+print = functools.partial(print, flush=True)  # show logs live in GitHub
 UA = "Mozilla/5.0 (compatible; NicheRadar/1.0)"
 
 SCHEMA = {
@@ -125,9 +127,12 @@ def fetch_all(feeds, wait):
     for feed in feeds:
         for attempt in (1, 2):
             try:
-                posts += fetch_feed(feed)
+                got = fetch_feed(feed)
+                posts += got
+                print(f"  feed ok ({len(got)} posts): {feed['rss_url'][:80]}")
                 break
             except Exception as ex:  # noqa: BLE001
+                print(f"  feed problem ({ex}): {feed['rss_url'][:80]}")
                 if attempt == 1:
                     time.sleep(wait)
                 else:
@@ -163,7 +168,7 @@ def call_gemini(model, prompt, api_key):
                 "temperature": 0.3,
             },
         },
-        timeout=120,
+        timeout=60,
     )
     if r.status_code != 200:
         raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
@@ -191,17 +196,24 @@ def score_post(post, cfg, api_key, gemini=call_gemini):
 
 
 def score_all(posts, cfg, api_key, gemini=call_gemini):
+    """Score in small groups. Stop early if the AI keeps failing (quota/key problem).
+    Returns (results, skipped) - skipped posts were never tried and can be retried next run."""
     size = max(1, int(cfg["ai"]["batch_size"]))
     delay = cfg["ai"]["batch_delay_seconds"]
-    results = []
+    results, bad_groups = [], 0
     for i in range(0, len(posts), size):
         chunk = posts[i:i + size]
+        print(f"  AI: scoring posts {i + 1}-{i + len(chunk)} of {len(posts)}")
         with ThreadPoolExecutor(max_workers=size) as pool:
             outs = list(pool.map(lambda p: score_post(p, cfg, api_key, gemini), chunk))
         results += [(p, res, err) for p, (res, err) in zip(chunk, outs)]
+        bad_groups = bad_groups + 1 if all(res is None for res, _ in outs) else 0
+        if bad_groups >= 2:
+            print(f"  AI keeps failing ({outs[0][1][:120]}). Stopping early; the rest waits for the next run.")
+            return results, posts[i + size:]
         if i + size < len(posts):
             time.sleep(delay)
-    return results
+    return results, []
 
 
 # ---------- outputs ----------
@@ -294,19 +306,25 @@ def run(cfg, dry_run=False, gemini=call_gemini):
 
     seen = load_seen()
     seen_set = set(seen)
-    fresh = []
+    fresh, cap = [], int(cfg.get("max_posts_per_run", 10))
     for p in posts:  # keyword filter first, so only matching posts are remembered
         key = dedupe_key(p)
         if not key or key in seen_set or not matches_keywords(p, cfg["keywords"]):
             continue
+        if len(fresh) >= cap:  # leave the rest for the next run
+            continue
         seen_set.add(key)
         seen.append(key)
         fresh.append(p)
-    print(f"{len(fresh)} new posts match keywords")
+    print(f"{len(fresh)} new posts to score (max {cap} per run; the rest wait for the next run)")
 
+    scored, skipped = [], []
     try:
-        scored = score_all(fresh, cfg, api_key, gemini) if fresh else []
+        if fresh:
+            scored, skipped = score_all(fresh, cfg, api_key, gemini)
     finally:
+        skipped_keys = {dedupe_key(p) for p in skipped}
+        seen = [k for k in seen if k not in skipped_keys]
         if not dry_run:
             save_seen(seen)
 
